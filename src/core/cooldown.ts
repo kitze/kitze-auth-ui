@@ -10,6 +10,36 @@ export const DEFAULT_RESEND_COOLDOWN_MS = 60_000;
 export const DEFAULT_RESEND_MAX_PER_HOUR = 5;
 export const DEFAULT_RESEND_WINDOW_MS = 60 * 60 * 1000;
 
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+function normalizeNow(value: number | undefined): number {
+  return value !== undefined && Number.isFinite(value) ? value : Date.now();
+}
+
+function normalizeNonNegativeMs(
+  value: number | undefined,
+  fallback: number,
+): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(0, value);
+}
+
+function normalizeMaxPerHour(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return DEFAULT_RESEND_MAX_PER_HOUR;
+  }
+  return Math.max(1, Math.floor(value));
+}
+
+function toSafeIsoString(epochMs: number): string | null {
+  if (!Number.isFinite(epochMs) || Math.abs(epochMs) > MAX_DATE_MS) {
+    return null;
+  }
+  return new Date(epochMs).toISOString();
+}
+
 export function toEpochMs(value: string | number): number | null {
   if (typeof value === "number") {
     return Number.isFinite(value) ? value : null;
@@ -23,11 +53,15 @@ export function getRecentResendTimestamps(
   now: number = Date.now(),
   windowMs: number = DEFAULT_RESEND_WINDOW_MS,
 ): number[] {
-  const validWindow = Math.max(0, windowMs);
+  const safeNow = normalizeNow(now);
+  const validWindow = normalizeNonNegativeMs(windowMs, DEFAULT_RESEND_WINDOW_MS);
+  if (validWindow <= 0) {
+    return [];
+  }
   return timestamps
     .map(toEpochMs)
-    .filter((ts): ts is number => ts !== null && ts <= now + 5_000)
-    .filter((ts) => now - ts < validWindow)
+    .filter((ts): ts is number => ts !== null && ts <= safeNow + 5_000)
+    .filter((ts) => safeNow - ts < validWindow)
     .sort((a, b) => a - b);
 }
 
@@ -35,21 +69,34 @@ export function computeResendCooldownStatus(
   timestamps: readonly (string | number)[],
   options: ResendCooldownOptions & { now?: number } = {},
 ): ResendCooldownStatus {
-  const now = options.now ?? Date.now();
-  const cooldownMs = Math.max(0, options.cooldownMs ?? DEFAULT_RESEND_COOLDOWN_MS);
-  const maxPerHour = Math.max(1, options.maxPerHour ?? DEFAULT_RESEND_MAX_PER_HOUR);
-  const windowMs = Math.max(cooldownMs, options.windowMs ?? DEFAULT_RESEND_WINDOW_MS);
+  const now = normalizeNow(options.now);
+  const cooldownMs = normalizeNonNegativeMs(
+    options.cooldownMs,
+    DEFAULT_RESEND_COOLDOWN_MS,
+  );
+  const maxPerHour = normalizeMaxPerHour(options.maxPerHour);
+  const windowMs = normalizeNonNegativeMs(
+    options.windowMs,
+    DEFAULT_RESEND_WINDOW_MS,
+  );
 
-  const recent = getRecentResendTimestamps(timestamps, now, windowMs);
-  const lastSentAt = recent.length > 0 ? recent[recent.length - 1] : undefined;
+  const recentInWindow = getRecentResendTimestamps(timestamps, now, windowMs);
+  const recentForCooldown =
+    cooldownMs > windowMs
+      ? getRecentResendTimestamps(timestamps, now, cooldownMs)
+      : recentInWindow;
+  const lastSentAt =
+    cooldownMs > 0 && recentForCooldown.length > 0
+      ? recentForCooldown[recentForCooldown.length - 1]
+      : undefined;
   const cooldownEndsAt = lastSentAt !== undefined ? lastSentAt + cooldownMs : 0;
 
-  const hourlyLimitReached = recent.length >= maxPerHour;
-  const oldestInWindow = recent[0];
+  const hourlyLimitReached = windowMs > 0 && recentInWindow.length >= maxPerHour;
+  const limitTimestamp = hourlyLimitReached
+    ? recentInWindow[recentInWindow.length - maxPerHour]
+    : undefined;
   const hourlyWindowEndsAt =
-    hourlyLimitReached && oldestInWindow !== undefined
-      ? oldestInWindow + windowMs
-      : 0;
+    limitTimestamp !== undefined ? limitTimestamp + windowMs : 0;
 
   const blockedUntil = Math.max(cooldownEndsAt, hourlyWindowEndsAt);
   const canResend = now >= blockedUntil;
@@ -64,9 +111,9 @@ export function computeResendCooldownStatus(
 
   return {
     canResend,
-    canResendAt: canResend ? null : new Date(blockedUntil).toISOString(),
+    canResendAt: canResend ? null : toSafeIsoString(blockedUntil),
     maxPerHour,
-    sendsInLastHour: recent.length,
+    sendsInLastHour: recentInWindow.length,
     reason,
   };
 }
@@ -82,7 +129,7 @@ export function getRemainingCooldownMs(
   if (target === null) {
     return 0;
   }
-  return Math.max(0, target - now);
+  return Math.max(0, target - normalizeNow(now));
 }
 
 export function formatResendRetryDelay(
@@ -110,8 +157,14 @@ export function getResendBlockMessage(
   status: ResendCooldownStatus,
   now: number = Date.now(),
 ): string {
-  if (status.canResend || !status.canResendAt) {
+  if (status.canResend) {
     return "You can resend the verification email now.";
+  }
+
+  if (!status.canResendAt) {
+    return status.reason === "hourly_limit"
+      ? "Hourly resend limit reached. Please try again later."
+      : "Please wait before requesting another verification email.";
   }
 
   const waitMs = getRemainingCooldownMs(status.canResendAt, now);
@@ -140,7 +193,12 @@ export function sanitizeNextUrl(
     return fallback;
   }
   const trimmed = next.trim();
-  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.startsWith("/\\")) {
+  if (
+    !trimmed.startsWith("/") ||
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("/\\") ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
     return fallback;
   }
   return trimmed;
@@ -154,8 +212,21 @@ export function buildAuthHref(basePath: string, nextUrl?: string | null): string
   if (!safe) {
     return basePath;
   }
-  const separator = basePath.includes("?") ? "&" : "?";
-  return `${basePath}${separator}next=${encodeURIComponent(safe)}`;
+
+  const hashIndex = basePath.indexOf("#");
+  const withoutHash = hashIndex === -1 ? basePath : basePath.slice(0, hashIndex);
+  const hash = hashIndex === -1 ? "" : basePath.slice(hashIndex);
+
+  const queryIndex = withoutHash.indexOf("?");
+  const pathname =
+    queryIndex === -1 ? withoutHash : withoutHash.slice(0, queryIndex);
+  const search = queryIndex === -1 ? "" : withoutHash.slice(queryIndex + 1);
+
+  const params = new URLSearchParams(search);
+  params.set("next", safe);
+  const queryString = params.toString();
+
+  return `${pathname}${queryString ? `?${queryString}` : ""}${hash}`;
 }
 
 export function normalizeAuthResult(
@@ -171,18 +242,30 @@ export function normalizeAuthResult(
     };
   }
 
-  const fieldErrors: AuthFieldErrors = result.fieldErrors ?? {};
-  const hasFieldErrors = Object.values(fieldErrors).some(
-    (v) => typeof v === "string" && v.trim().length > 0,
-  );
-  const error = result.error ?? null;
+  const fieldErrors: AuthFieldErrors = {};
+  if (result.fieldErrors) {
+    for (const [key, value] of Object.entries(result.fieldErrors)) {
+      if (typeof value === "string" && value.trim().length > 0) {
+        fieldErrors[key] = value;
+      }
+    }
+  }
+  const hasFieldErrors = Object.keys(fieldErrors).length > 0;
+  const error =
+    typeof result.error === "string" && result.error.trim().length > 0
+      ? result.error
+      : null;
+  const message =
+    typeof result.message === "string" && result.message.trim().length > 0
+      ? result.message
+      : null;
   const ok = result.ok ?? (!error && !hasFieldErrors);
 
   return {
     ok,
     error,
     fieldErrors,
-    message: result.message ?? null,
+    message,
     redirectTo: result.redirectTo ?? null,
   };
 }

@@ -44,6 +44,7 @@ export interface SocialAuthButtonsProps {
   /** Stack vertically or render as a 2-column grid. @default "stack" */
   layout?: "stack" | "grid";
   disabled?: boolean;
+  onPendingChange?: (pending: boolean, provider: SocialProviderId | null) => void;
   onSuccess?: (
     provider: SocialProviderId,
     result: NormalizedAuthResult,
@@ -72,6 +73,7 @@ export function SocialAuthButtons({
   labelPrefix = "Continue with",
   layout = "stack",
   disabled = false,
+  onPendingChange,
   onSuccess,
   onError,
   className,
@@ -80,6 +82,22 @@ export function SocialAuthButtons({
   const [pendingProvider, setPendingProvider] =
     React.useState<SocialProviderId | null>(null);
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
+
+  const mountedRef = React.useRef(true);
+  const pendingRef = React.useRef<SocialProviderId | null>(null);
+  const onPendingChangeRef = React.useRef(onPendingChange);
+  onPendingChangeRef.current = onPendingChange;
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (pendingRef.current !== null) {
+        pendingRef.current = null;
+        onPendingChangeRef.current?.(false, null);
+      }
+    };
+  }, []);
 
   const normalizedProviders = React.useMemo(
     () => providers.map(normalizeProvider),
@@ -93,12 +111,26 @@ export function SocialAuthButtons({
   const safeNext = nextUrl ? sanitizeNextUrl(nextUrl, "") || undefined : undefined;
 
   const handleSocialClick = async (provider: SocialProviderOption) => {
-    if (!authAdapter?.signInSocial || disabled || provider.disabled) {
+    if (
+      !authAdapter?.signInSocial ||
+      disabled ||
+      provider.disabled ||
+      pendingRef.current !== null
+    ) {
       return;
     }
 
+    const fallbackMessage = `${provider.label ?? SOCIAL_PROVIDER_LABELS[provider.id]} sign-in failed.`;
+
+    pendingRef.current = provider.id;
     setErrorMessage(null);
     setPendingProvider(provider.id);
+    onPendingChangeRef.current?.(true, provider.id);
+
+    let outcome:
+      | { ok: true; result: NormalizedAuthResult }
+      | { ok: false; error: string };
+
     try {
       const raw = await authAdapter.signInSocial({
         provider: provider.id,
@@ -106,23 +138,32 @@ export function SocialAuthButtons({
       });
       const result = normalizeAuthResult(raw);
       if (!result.ok) {
-        const message =
-          result.error ??
-          `${provider.label ?? SOCIAL_PROVIDER_LABELS[provider.id]} sign-in failed.`;
-        setErrorMessage(message);
-        onError?.(provider.id, message);
+        outcome = { ok: false, error: result.error ?? fallbackMessage };
+      } else {
+        outcome = { ok: true, result };
+      }
+    } catch (err) {
+      const { error } = extractAuthError(err, fallbackMessage);
+      outcome = { ok: false, error };
+    }
+
+    if (!mountedRef.current) {
+      return;
+    }
+
+    try {
+      if (!outcome.ok) {
+        setErrorMessage(outcome.error);
+        onError?.(provider.id, outcome.error);
         return;
       }
-      onSuccess?.(provider.id, result);
-    } catch (err) {
-      const { error } = extractAuthError(
-        err,
-        `${provider.label ?? SOCIAL_PROVIDER_LABELS[provider.id]} sign-in failed.`,
-      );
-      setErrorMessage(error);
-      onError?.(provider.id, error);
+      onSuccess?.(provider.id, outcome.result);
     } finally {
-      setPendingProvider(null);
+      pendingRef.current = null;
+      if (mountedRef.current) {
+        setPendingProvider(null);
+      }
+      onPendingChangeRef.current?.(false, null);
     }
   };
 

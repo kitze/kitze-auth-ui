@@ -16,7 +16,13 @@ import {
   SocialAuthButtons,
   type SocialProviderInput,
 } from "./SocialAuthButtons";
-import { AuthLink, cx, type AuthNavigationProps } from "./utils";
+import {
+  AuthLink,
+  cx,
+  resolveFormErrorMessage,
+  validateEmailField,
+  type AuthNavigationProps,
+} from "./utils";
 
 export interface SignUpFormClassNames {
   root?: string;
@@ -114,6 +120,7 @@ export function SignUpForm({
   const [password, setPassword] = React.useState("");
   const [passwordConfirmation, setPasswordConfirmation] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
+  const [socialPending, setSocialPending] = React.useState(false);
   const [submittedMessage, setSubmittedMessage] = React.useState<string | null>(
     null,
   );
@@ -122,15 +129,28 @@ export function SignUpForm({
     initialFieldErrors ?? {},
   );
 
+  const mountedRef = React.useRef(true);
+  const submittingRef = React.useRef(false);
+  const socialPendingRef = React.useRef(false);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   React.useEffect(() => {
     setFormError(initialError);
   }, [initialError]);
 
   React.useEffect(() => {
-    if (initialFieldErrors) {
-      setFieldErrors(initialFieldErrors);
-    }
+    setFieldErrors(initialFieldErrors ?? {});
   }, [initialFieldErrors]);
+
+  const busy = submitting || socialPending;
+  const hasEmailHandler = Boolean(authAdapter?.signUpEmail);
+  const verificationSent = submittedMessage !== null;
 
   const safeNext = sanitizeNextUrl(nextUrl, "/app");
   const resolvedSignInHref =
@@ -142,15 +162,28 @@ export function SignUpForm({
       ? `Get started with ${appName} in seconds.`
       : "Enter your details to create a new account.");
 
+  const handleSocialPendingChange = React.useCallback((pending: boolean) => {
+    socialPendingRef.current = pending;
+    setSocialPending(pending);
+  }, []);
+
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!authAdapter?.signUpEmail) {
+    if (
+      !authAdapter?.signUpEmail ||
+      submittingRef.current ||
+      socialPendingRef.current
+    ) {
       return;
     }
 
     const clientErrors: AuthFieldErrors = {};
     if (showNameField && !name.trim()) {
       clientErrors.name = "Please enter your name.";
+    }
+    const emailError = validateEmailField(email, event.currentTarget);
+    if (emailError) {
+      clientErrors.email = emailError;
     }
     if (password.length < minPasswordLength) {
       clientErrors.password = `Password must be at least ${minPasswordLength} characters.`;
@@ -166,9 +199,28 @@ export function SignUpForm({
       return;
     }
 
+    const visibleFields: string[] = [
+      ...(showNameField ? ["name"] : []),
+      "email",
+      "password",
+      ...(requirePasswordConfirmation
+        ? ["passwordConfirmation", "password_confirmation"]
+        : []),
+    ];
+
+    submittingRef.current = true;
     setSubmitting(true);
     setFormError(null);
     setFieldErrors({});
+
+    let outcome:
+      | { ok: true; result: NormalizedAuthResult }
+      | {
+          ok: false;
+          bannerError: string | null;
+          callbackError: string;
+          fieldErrors: AuthFieldErrors;
+        };
 
     try {
       const raw = await authAdapter.signUpEmail({
@@ -183,30 +235,62 @@ export function SignUpForm({
       const result = normalizeAuthResult(raw);
 
       if (!result.ok) {
-        const message = result.error ?? "Unable to create account.";
-        setFormError(result.error);
-        setFieldErrors(result.fieldErrors);
-        onError?.(message, result.fieldErrors);
-        return;
-      }
-
-      if (showVerificationSentState) {
-        setSubmittedMessage(
-          result.message ??
-            "Check your email for a verification link to finish setting up your account.",
+        const bannerError = resolveFormErrorMessage(
+          result.error,
+          result.fieldErrors,
+          visibleFields,
+          "Unable to create account.",
         );
+        const callbackError =
+          result.error ?? bannerError ?? "Unable to create account.";
+        outcome = {
+          ok: false,
+          bannerError,
+          callbackError,
+          fieldErrors: result.fieldErrors,
+        };
+      } else {
+        outcome = { ok: true, result };
       }
-      onSuccess?.(result);
     } catch (err) {
       const extracted = extractAuthError(
         err,
         "Unable to create account. Please try again.",
       );
-      setFormError(extracted.error);
-      setFieldErrors(extracted.fieldErrors);
-      onError?.(extracted.error, extracted.fieldErrors);
+      outcome = {
+        ok: false,
+        bannerError: extracted.error,
+        callbackError: extracted.error,
+        fieldErrors: extracted.fieldErrors,
+      };
+    }
+
+    if (!mountedRef.current) {
+      submittingRef.current = false;
+      return;
+    }
+
+    try {
+      if (!outcome.ok) {
+        setFormError(outcome.bannerError);
+        setFieldErrors(outcome.fieldErrors);
+        onError?.(outcome.callbackError, outcome.fieldErrors);
+        return;
+      }
+
+      if (showVerificationSentState) {
+        const message =
+          outcome.result.message && outcome.result.message.trim().length > 0
+            ? outcome.result.message
+            : "Check your email for a verification link to finish setting up your account.";
+        setSubmittedMessage(message);
+      }
+      onSuccess?.(outcome.result);
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -236,7 +320,7 @@ export function SignUpForm({
             classNames?.title,
           )}
         >
-          {submittedMessage ? "Check your email" : title}
+          {verificationSent ? "Check your email" : title}
         </h2>
         <p
           data-slot="signup-description"
@@ -245,7 +329,7 @@ export function SignUpForm({
             classNames?.description,
           )}
         >
-          {submittedMessage ?? resolvedDescription}
+          {verificationSent ? submittedMessage : resolvedDescription}
         </p>
       </div>
 
@@ -253,7 +337,7 @@ export function SignUpForm({
         data-slot="signup-content"
         className={cx("space-y-4", classNames?.content)}
       >
-        {submittedMessage ? (
+        {verificationSent ? (
           <div
             role="status"
             data-slot="signup-success"
@@ -301,6 +385,7 @@ export function SignUpForm({
                   labelPrefix={socialLabelPrefix}
                   layout={socialLayout}
                   disabled={submitting}
+                  onPendingChange={handleSocialPendingChange}
                   onSuccess={(_provider, result) => onSuccess?.(result)}
                   onError={(_provider, message) => onError?.(message, {})}
                 />
@@ -351,7 +436,7 @@ export function SignUpForm({
                       value={name}
                       onChange={(e) => setName(e.target.value)}
                       placeholder="Alex Rivera"
-                      disabled={submitting}
+                      disabled={busy}
                       aria-invalid={Boolean(fieldErrors.name) || undefined}
                       className={cx(INPUT_CLASS, classNames?.input)}
                     />
@@ -388,7 +473,7 @@ export function SignUpForm({
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="alex@example.com"
-                    disabled={submitting}
+                    disabled={busy}
                     aria-invalid={Boolean(fieldErrors.email) || undefined}
                     className={cx(INPUT_CLASS, classNames?.input)}
                   />
@@ -425,7 +510,7 @@ export function SignUpForm({
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder={`At least ${minPasswordLength} characters`}
-                    disabled={submitting}
+                    disabled={busy}
                     aria-invalid={Boolean(fieldErrors.password) || undefined}
                     className={cx(INPUT_CLASS, classNames?.input)}
                   />
@@ -463,7 +548,7 @@ export function SignUpForm({
                       value={passwordConfirmation}
                       onChange={(e) => setPasswordConfirmation(e.target.value)}
                       placeholder="Repeat your password"
-                      disabled={submitting}
+                      disabled={busy}
                       aria-invalid={
                         Boolean(
                           fieldErrors.passwordConfirmation ??
@@ -490,7 +575,7 @@ export function SignUpForm({
 
                 <button
                   type="submit"
-                  disabled={submitting}
+                  disabled={busy || !hasEmailHandler}
                   className={cx(SUBMIT_BUTTON_CLASS, classNames?.submitButton)}
                 >
                   {submitting ? <SpinnerIcon /> : <UserPlusIcon />}

@@ -25,6 +25,25 @@ export interface SignInModalProps
   classNames?: SignInModalClassNames;
 }
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "area[href]",
+  "button:not([disabled])",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) =>
+      !el.hasAttribute("hidden") &&
+      el.getAttribute("aria-hidden") !== "true" &&
+      el.getAttribute("aria-disabled") !== "true",
+  );
+}
+
 export function SignInModal({
   open,
   onOpenChange,
@@ -41,33 +60,114 @@ export function SignInModal({
   ...formProps
 }: SignInModalProps): React.ReactElement | null {
   const titleId = React.useId();
+  const panelRef = React.useRef<HTMLDivElement | null>(null);
+  const activeSessionRef = React.useRef<symbol | null>(null);
+  const [sessionToken, setSessionToken] = React.useState<symbol | null>(() =>
+    open ? Symbol("signin-modal-session") : null,
+  );
+
+  const onOpenChangeRef = React.useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+
+  const closeOnEscapeRef = React.useRef(closeOnEscape);
+  closeOnEscapeRef.current = closeOnEscape;
+
+  const closeOnSuccessRef = React.useRef(closeOnSuccess);
+  closeOnSuccessRef.current = closeOnSuccess;
+
+  const onSuccessRef = React.useRef(onSuccess);
+  onSuccessRef.current = onSuccess;
 
   React.useEffect(() => {
-    if (!open || !closeOnEscape) {
+    if (!open) {
+      activeSessionRef.current = null;
+      setSessionToken(null);
       return;
     }
 
+    const token = Symbol("signin-modal-session");
+    activeSessionRef.current = token;
+    setSessionToken(token);
+
+    const previousActiveElement =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+
+    const panel = panelRef.current;
+    if (panel && !panel.contains(document.activeElement)) {
+      const focusables = getFocusableElements(panel);
+      const initialTarget = focusables[0] ?? panel;
+      initialTarget.focus();
+    }
+
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onOpenChange(false);
+      if (event.key === "Escape" && closeOnEscapeRef.current) {
+        event.preventDefault();
+        onOpenChangeRef.current(false);
+        return;
+      }
+
+      if (event.key === "Tab") {
+        const currentPanel = panelRef.current;
+        if (!currentPanel) {
+          return;
+        }
+        const focusables = getFocusableElements(currentPanel);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          currentPanel.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+
+        if (event.shiftKey) {
+          if (
+            active === first ||
+            active === currentPanel ||
+            !currentPanel.contains(active)
+          ) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !currentPanel.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
+      if (activeSessionRef.current === token) {
+        activeSessionRef.current = null;
+      }
+      if (previousActiveElement && previousActiveElement.isConnected) {
+        previousActiveElement.focus();
+      }
     };
-  }, [open, closeOnEscape, onOpenChange]);
+  }, [open]);
 
   if (!open) {
     return null;
   }
 
+  const capturedSession = sessionToken;
+
   const handleSuccess = (result: NormalizedAuthResult) => {
-    if (closeOnSuccess) {
-      onOpenChange(false);
+    if (
+      capturedSession === null ||
+      activeSessionRef.current !== capturedSession
+    ) {
+      return;
     }
-    onSuccess?.(result);
+    if (closeOnSuccessRef.current) {
+      onOpenChangeRef.current(false);
+    }
+    onSuccessRef.current?.(result);
   };
 
   return (
@@ -84,12 +184,14 @@ export function SignInModal({
       )}
     >
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        tabIndex={-1}
         data-slot="signin-modal-panel"
         className={cx(
-          "relative w-full max-w-md rounded-2xl border border-neutral-200 bg-white p-6 shadow-xl dark:border-neutral-800 dark:bg-neutral-950",
+          "relative max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto overscroll-contain rounded-2xl border border-neutral-200 bg-white p-6 shadow-xl focus:outline-none dark:border-neutral-800 dark:bg-neutral-950",
           className,
           classNames?.panel,
         )}

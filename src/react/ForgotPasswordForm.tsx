@@ -12,7 +12,14 @@ import {
   MailIcon,
   SpinnerIcon,
 } from "./icons";
-import { AuthLink, cx, type AuthNavigationProps } from "./utils";
+import {
+  AuthLink,
+  cx,
+  resolveFormErrorMessage,
+  type AuthNavigationProps,
+} from "./utils";
+
+const FORGOT_PASSWORD_VISIBLE_FIELDS = ["email"] as const;
 
 export interface ForgotPasswordFormClassNames {
   root?: string;
@@ -71,53 +78,109 @@ export function ForgotPasswordForm({
   const emailId = React.useId();
   const [email, setEmail] = React.useState(defaultEmail);
   const [submitting, setSubmitting] = React.useState(false);
-  const [statusMessage, setStatusMessage] = React.useState<string | null>(
-    initialStatusMessage,
+  const [operationStatus, setOperationStatus] = React.useState<string | null>(
+    null,
   );
   const [formError, setFormError] = React.useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = React.useState<AuthFieldErrors>({});
 
+  const mountedRef = React.useRef(true);
+  const submittingRef = React.useRef(false);
+
   React.useEffect(() => {
-    setStatusMessage(initialStatusMessage);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    setOperationStatus(null);
   }, [initialStatusMessage]);
+
+  const hasHandler = Boolean(authAdapter?.forgotPassword);
+  const displayedStatus =
+    operationStatus ?? (formError ? null : initialStatusMessage);
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!authAdapter?.forgotPassword) {
+    if (!authAdapter?.forgotPassword || submittingRef.current) {
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
+    setOperationStatus(null);
     setFormError(null);
     setFieldErrors({});
+
+    let outcome:
+      | { ok: true; result: NormalizedAuthResult }
+      | {
+          ok: false;
+          bannerError: string | null;
+          callbackError: string;
+          fieldErrors: AuthFieldErrors;
+        };
 
     try {
       const raw = await authAdapter.forgotPassword({ email: email.trim() });
       const result = normalizeAuthResult(raw);
 
       if (!result.ok) {
-        const message = result.error ?? "Unable to send reset link.";
-        setFormError(result.error);
-        setFieldErrors(result.fieldErrors);
-        onError?.(message, result.fieldErrors);
-        return;
+        const bannerError = resolveFormErrorMessage(
+          result.error,
+          result.fieldErrors,
+          FORGOT_PASSWORD_VISIBLE_FIELDS,
+          "Unable to send reset link.",
+        );
+        const callbackError =
+          result.error ?? bannerError ?? "Unable to send reset link.";
+        outcome = {
+          ok: false,
+          bannerError,
+          callbackError,
+          fieldErrors: result.fieldErrors,
+        };
+      } else {
+        outcome = { ok: true, result };
       }
-
-      setStatusMessage(
-        result.message ??
-          "If an account exists for that email, we sent a password reset link.",
-      );
-      onSuccess?.(result);
     } catch (err) {
       const extracted = extractAuthError(
         err,
         "Unable to send reset link. Please try again.",
       );
-      setFormError(extracted.error);
-      setFieldErrors(extracted.fieldErrors);
-      onError?.(extracted.error, extracted.fieldErrors);
+      outcome = {
+        ok: false,
+        bannerError: extracted.error,
+        callbackError: extracted.error,
+        fieldErrors: extracted.fieldErrors,
+      };
+    }
+
+    if (!mountedRef.current) {
+      submittingRef.current = false;
+      return;
+    }
+
+    try {
+      if (!outcome.ok) {
+        setFormError(outcome.bannerError);
+        setFieldErrors(outcome.fieldErrors);
+        onError?.(outcome.callbackError, outcome.fieldErrors);
+        return;
+      }
+
+      setOperationStatus(
+        outcome.result.message ??
+          "If an account exists for that email, we sent a password reset link.",
+      );
+      onSuccess?.(outcome.result);
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -159,7 +222,7 @@ export function ForgotPasswordForm({
       </div>
 
       <div className="space-y-4">
-        {statusMessage && (
+        {displayedStatus && (
           <div
             role="status"
             data-slot="forgot-password-status"
@@ -169,7 +232,7 @@ export function ForgotPasswordForm({
             )}
           >
             <CheckCircleIcon className="mt-0.5 text-emerald-600 dark:text-emerald-400" />
-            <span>{statusMessage}</span>
+            <span>{displayedStatus}</span>
           </div>
         )}
 
@@ -221,7 +284,7 @@ export function ForgotPasswordForm({
 
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || !hasHandler}
             className={cx(SUBMIT_BUTTON_CLASS, classNames?.submitButton)}
           >
             {submitting ? <SpinnerIcon /> : <MailIcon />}

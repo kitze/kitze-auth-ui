@@ -12,7 +12,20 @@ import {
   KeyRoundIcon,
   SpinnerIcon,
 } from "./icons";
-import { AuthLink, cx, type AuthNavigationProps } from "./utils";
+import {
+  AuthLink,
+  cx,
+  resolveFormErrorMessage,
+  validateEmailField,
+  type AuthNavigationProps,
+} from "./utils";
+
+const RESET_PASSWORD_VISIBLE_FIELDS = [
+  "email",
+  "password",
+  "passwordConfirmation",
+  "password_confirmation",
+] as const;
 
 export interface ResetPasswordFormClassNames {
   root?: string;
@@ -87,9 +100,39 @@ export function ResetPasswordForm({
   const [formError, setFormError] = React.useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = React.useState<AuthFieldErrors>({});
 
+  const mountedRef = React.useRef(true);
+  const submittingRef = React.useRef(false);
+  const requestGenRef = React.useRef(0);
+  const prevContextRef = React.useRef({ token, initialEmail });
+
   React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestGenRef.current += 1;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (
+      prevContextRef.current.token === token &&
+      prevContextRef.current.initialEmail === initialEmail
+    ) {
+      return;
+    }
+    prevContextRef.current = { token, initialEmail };
+    requestGenRef.current += 1;
+    submittingRef.current = false;
     setEmail(initialEmail);
-  }, [initialEmail]);
+    setPassword("");
+    setPasswordConfirmation("");
+    setSubmitting(false);
+    setSuccessMessage(null);
+    setFormError(null);
+    setFieldErrors({});
+  }, [token, initialEmail]);
+
+  const hasHandler = Boolean(authAdapter?.resetPassword);
 
   const resolvedDescription =
     description ??
@@ -99,11 +142,17 @@ export function ResetPasswordForm({
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!authAdapter?.resetPassword) {
+    if (!authAdapter?.resetPassword || submittingRef.current) {
       return;
     }
 
+    setSuccessMessage(null);
+
     const clientErrors: AuthFieldErrors = {};
+    const emailError = validateEmailField(email, event.currentTarget);
+    if (emailError) {
+      clientErrors.email = emailError;
+    }
     if (password.length < minPasswordLength) {
       clientErrors.password = `Password must be at least ${minPasswordLength} characters.`;
     }
@@ -118,9 +167,20 @@ export function ResetPasswordForm({
       return;
     }
 
+    const gen = requestGenRef.current;
+    submittingRef.current = true;
     setSubmitting(true);
     setFormError(null);
     setFieldErrors({});
+
+    let outcome:
+      | { ok: true; result: NormalizedAuthResult }
+      | {
+          ok: false;
+          bannerError: string | null;
+          callbackError: string;
+          fieldErrors: AuthFieldErrors;
+        };
 
     try {
       const raw = await authAdapter.resetPassword({
@@ -132,29 +192,62 @@ export function ResetPasswordForm({
       const result = normalizeAuthResult(raw);
 
       if (!result.ok) {
-        const message = result.error ?? "Unable to update password.";
-        setFormError(result.error);
-        setFieldErrors(result.fieldErrors);
-        onError?.(message, result.fieldErrors);
-        return;
+        const bannerError = resolveFormErrorMessage(
+          result.error,
+          result.fieldErrors,
+          RESET_PASSWORD_VISIBLE_FIELDS,
+          "Unable to update password.",
+        );
+        const callbackError =
+          result.error ?? bannerError ?? "Unable to update password.";
+        outcome = {
+          ok: false,
+          bannerError,
+          callbackError,
+          fieldErrors: result.fieldErrors,
+        };
+      } else {
+        outcome = { ok: true, result };
       }
-
-      setSuccessMessage(
-        result.message ?? "Your password has been updated. You can sign in now.",
-      );
-      setPassword("");
-      setPasswordConfirmation("");
-      onSuccess?.(result);
     } catch (err) {
       const extracted = extractAuthError(
         err,
         "Unable to reset password. Your reset link may have expired.",
       );
-      setFormError(extracted.error);
-      setFieldErrors(extracted.fieldErrors);
-      onError?.(extracted.error, extracted.fieldErrors);
+      outcome = {
+        ok: false,
+        bannerError: extracted.error,
+        callbackError: extracted.error,
+        fieldErrors: extracted.fieldErrors,
+      };
+    }
+
+    if (!mountedRef.current || gen !== requestGenRef.current) {
+      return;
+    }
+
+    try {
+      if (!outcome.ok) {
+        setFormError(outcome.bannerError);
+        setFieldErrors(outcome.fieldErrors);
+        onError?.(outcome.callbackError, outcome.fieldErrors);
+        return;
+      }
+
+      setSuccessMessage(
+        outcome.result.message ??
+          "Your password has been updated. You can sign in now.",
+      );
+      setPassword("");
+      setPasswordConfirmation("");
+      onSuccess?.(outcome.result);
     } finally {
-      setSubmitting(false);
+      if (gen === requestGenRef.current) {
+        submittingRef.current = false;
+        if (mountedRef.current) {
+          setSubmitting(false);
+        }
+      }
     }
   };
 
@@ -326,7 +419,7 @@ export function ResetPasswordForm({
 
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || !hasHandler}
             className={cx(SUBMIT_BUTTON_CLASS, classNames?.submitButton)}
           >
             {submitting ? <SpinnerIcon /> : <KeyRoundIcon />}

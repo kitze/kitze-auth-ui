@@ -1,6 +1,6 @@
 {
   "name": "@kitze/auth-ui",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Framework-agnostic React 19 auth UI components: sign-in/sign-up forms, modal, social OAuth buttons, password reset, and email verification cooldown",
   "type": "module",
   "sideEffects": false,

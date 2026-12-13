@@ -99,5 +99,132 @@ describe("@kitze/auth-ui core", () => {
       email: "Email already taken",
       password: "Too short",
     });
+
+    const blank = normalizeAuthResult({ ok: false, error: "   ", message: "  " });
+    expect(blank.ok).toBe(false);
+    expect(blank.error).toBeNull();
+    expect(blank.message).toBeNull();
+  });
+
+  it("computes rolling-window expiration accurately when sends exceed maxPerHour", () => {
+    const base = 1_700_000_000_000;
+    const windowMs = 60 * 60 * 1000;
+    const timestamps = [
+      base + 1_000,
+      base + 2_000,
+      base + 3_000, // 3rd timestamp: must expire to drop 7 -> 4 (< 5)
+      base + 4_000,
+      base + 5_000,
+      base + 6_000,
+      base + 7_000,
+    ];
+
+    const blocked = computeResendCooldownStatus(timestamps, {
+      now: base + 10_000,
+      maxPerHour: 5,
+      cooldownMs: 0,
+      windowMs,
+    });
+
+    const expectedExpiry = timestamps[2]! + windowMs;
+    expect(blocked.canResend).toBe(false);
+    expect(blocked.reason).toBe("hourly_limit");
+    expect(blocked.sendsInLastHour).toBe(7);
+    expect(blocked.canResendAt).toBe(new Date(expectedExpiry).toISOString());
+
+    const atExpiry = computeResendCooldownStatus(timestamps, {
+      now: expectedExpiry,
+      maxPerHour: 5,
+      cooldownMs: 0,
+      windowMs,
+    });
+    expect(atExpiry.canResend).toBe(true);
+    expect(atExpiry.canResendAt).toBeNull();
+    expect(atExpiry.sendsInLastHour).toBe(4);
+  });
+
+  it("handles non-finite, fractional, and out-of-range cooldown options without throwing", () => {
+    const now = 1_700_000_000_000;
+    const recent = [now - 10_000];
+
+    const infStatus = computeResendCooldownStatus(recent, {
+      now,
+      cooldownMs: Number.POSITIVE_INFINITY,
+      maxPerHour: Number.NaN,
+      windowMs: Number.NaN,
+    });
+    expect(infStatus.canResend).toBe(false);
+    expect(infStatus.maxPerHour).toBe(DEFAULT_RESEND_MAX_PER_HOUR);
+    expect(infStatus.canResendAt).not.toBeNull();
+
+    const fractional = computeResendCooldownStatus([now - 5_000, now - 1_000], {
+      now,
+      cooldownMs: 0,
+      maxPerHour: 2.9,
+    });
+    expect(fractional.maxPerHour).toBe(2);
+    expect(fractional.canResend).toBe(false);
+    expect(fractional.reason).toBe("hourly_limit");
+
+    const hugeDuration = computeResendCooldownStatus(recent, {
+      now,
+      cooldownMs: 1e20,
+    });
+    expect(hugeDuration.canResend).toBe(false);
+    expect(hugeDuration.canResendAt).toBeNull();
+  });
+
+  it("evaluates custom rolling window independently from a longer cooldown", () => {
+    const now = 1_700_000_000_000;
+    const sentTwoMinutesAgo = now - 120_000;
+
+    const status = computeResendCooldownStatus([sentTwoMinutesAgo], {
+      now,
+      cooldownMs: 300_000,
+      windowMs: 60_000,
+    });
+
+    expect(status.canResend).toBe(false);
+    expect(status.reason).toBe("cooldown");
+    expect(status.sendsInLastHour).toBe(0);
+    expect(status.canResendAt).toBe(
+      new Date(sentTwoMinutesAgo + 300_000).toISOString(),
+    );
+  });
+
+  it("formats block messages for undated blocked server statuses", () => {
+    expect(
+      getResendBlockMessage({
+        canResend: false,
+        canResendAt: null,
+        maxPerHour: 5,
+        sendsInLastHour: 5,
+        reason: "hourly_limit",
+      }),
+    ).toContain("Hourly resend limit reached");
+
+    expect(
+      getResendBlockMessage({
+        canResend: false,
+        canResendAt: null,
+        maxPerHour: 5,
+        sendsInLastHour: 1,
+        reason: "cooldown",
+      }),
+    ).toContain("Please wait");
+  });
+
+  it("preserves URL fragments and replaces existing next params in buildAuthHref", () => {
+    expect(buildAuthHref("/signup#details", "/billing")).toBe(
+      "/signup?next=%2Fbilling#details",
+    );
+    expect(buildAuthHref("/signup?tab=1#details", "/billing")).toBe(
+      "/signup?tab=1&next=%2Fbilling#details",
+    );
+    expect(buildAuthHref("/signup?next=%2Fold&tab=2#top", "/new")).toBe(
+      "/signup?next=%2Fnew&tab=2#top",
+    );
+    expect(sanitizeNextUrl("/\t/evil.example", "/app")).toBe("/app");
+    expect(sanitizeNextUrl("/\n/evil.example", "/app")).toBe("/app");
   });
 });

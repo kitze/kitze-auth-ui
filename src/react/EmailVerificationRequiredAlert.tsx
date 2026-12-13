@@ -73,8 +73,19 @@ export function EmailVerificationRequiredAlert({
   classNames,
 }: EmailVerificationRequiredAlertProps): React.ReactElement {
   const [sending, setSending] = React.useState(false);
+  const [hasSent, setHasSent] = React.useState(false);
   const [sentMessage, setSentMessage] = React.useState<string | null>(null);
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
+
+  const mountedRef = React.useRef(true);
+  const sendingRef = React.useRef(false);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const cooldown = useResendCooldown({
     cooldownMs,
@@ -85,6 +96,17 @@ export function EmailVerificationRequiredAlert({
     storageKey,
     tickMs,
   });
+
+  const prevSendsRef = React.useRef(cooldown.sendsInLastHour);
+  React.useEffect(() => {
+    if (prevSendsRef.current > 0 && cooldown.sendsInLastHour === 0) {
+      setHasSent(false);
+      setSentMessage(null);
+    }
+    prevSendsRef.current = cooldown.sendsInLastHour;
+  }, [cooldown.sendsInLastHour]);
+
+  const hasResendHandler = Boolean(onResend || authAdapter?.resendVerification);
 
   const resolvedDescription =
     description ??
@@ -99,12 +121,32 @@ export function EmailVerificationRequiredAlert({
         ? () => authAdapter.resendVerification?.({ email })
         : null);
 
-    if (!trigger || !canResendEnabled || !cooldown.canResend || sending) {
+    if (
+      !trigger ||
+      !canResendEnabled ||
+      !cooldown.canResend ||
+      sendingRef.current
+    ) {
       return;
     }
 
+    sendingRef.current = true;
     setSending(true);
+    setHasSent(false);
+    setSentMessage(null);
     setErrorMessage(null);
+
+    let outcome:
+      | {
+          ok: true;
+          message: string | null;
+          resendStatus?: ResendCooldownStatus;
+        }
+      | {
+          ok: false;
+          error: string;
+          resendStatus?: ResendCooldownStatus;
+        };
 
     try {
       const raw = await trigger();
@@ -112,37 +154,61 @@ export function EmailVerificationRequiredAlert({
 
       if (!result.ok) {
         const message = result.error ?? "Could not send verification email.";
-        setErrorMessage(message);
-        if (raw && raw.resendStatus) {
-          cooldown.syncServerStatus(raw.resendStatus);
-        }
-        onError?.(message);
-        return;
-      }
-
-      let nextStatus: ResendCooldownStatus;
-      if (raw && raw.resendStatus) {
-        cooldown.syncServerStatus(raw.resendStatus);
-        nextStatus = raw.resendStatus;
+        outcome = {
+          ok: false,
+          error: message,
+          resendStatus: raw?.resendStatus,
+        };
       } else {
-        nextStatus = cooldown.recordSend();
+        outcome = {
+          ok: true,
+          message: result.message,
+          resendStatus: raw?.resendStatus,
+        };
       }
-
-      setSentMessage(result.message ?? null);
-      onSuccess?.(nextStatus);
     } catch (err) {
       const { error } = extractAuthError(
         err,
         "Could not send verification email. Please try again.",
       );
-      setErrorMessage(error);
-      onError?.(error);
+      outcome = { ok: false, error };
+    }
+
+    if (!mountedRef.current) {
+      sendingRef.current = false;
+      return;
+    }
+
+    try {
+      if (!outcome.ok) {
+        setErrorMessage(outcome.error);
+        if (outcome.resendStatus) {
+          cooldown.syncServerStatus(outcome.resendStatus);
+        }
+        onError?.(outcome.error);
+        return;
+      }
+
+      let nextStatus: ResendCooldownStatus;
+      if (outcome.resendStatus) {
+        cooldown.syncServerStatus(outcome.resendStatus);
+        nextStatus = outcome.resendStatus;
+      } else {
+        nextStatus = cooldown.recordSend();
+      }
+
+      setHasSent(true);
+      setSentMessage(outcome.message ?? null);
+      onSuccess?.(nextStatus);
     } finally {
-      setSending(false);
+      sendingRef.current = false;
+      if (mountedRef.current) {
+        setSending(false);
+      }
     }
   };
 
-  const showSentCopy = sentMessage !== null || cooldown.sendsInLastHour > 0;
+  const showSentCopy = !errorMessage && hasSent;
 
   return (
     <div
@@ -199,7 +265,7 @@ export function EmailVerificationRequiredAlert({
               <button
                 type="button"
                 data-slot="email-verification-resend-button"
-                disabled={!cooldown.canResend || sending}
+                disabled={!hasResendHandler || !cooldown.canResend || sending}
                 onClick={() => {
                   void handleResend();
                 }}
@@ -212,7 +278,7 @@ export function EmailVerificationRequiredAlert({
                 <span>
                   {sending
                     ? resendingLabel
-                    : !cooldown.canResend
+                    : !cooldown.canResend && cooldown.remainingMs > 0
                       ? `${resendLabel} (${cooldown.formattedDelay})`
                       : resendLabel}
                 </span>
@@ -226,9 +292,13 @@ export function EmailVerificationRequiredAlert({
                     classNames?.countdown,
                   )}
                 >
-                  {cooldown.isHourlyLimited
-                    ? `Hourly limit reached (${cooldown.sendsInLastHour}/${cooldown.maxPerHour}). You can resend again in ${cooldown.formattedDelay}.`
-                    : `You can resend again in ${cooldown.formattedDelay}.`}
+                  {cooldown.remainingMs > 0
+                    ? cooldown.isHourlyLimited
+                      ? `Hourly limit reached (${cooldown.sendsInLastHour}/${cooldown.maxPerHour}). You can resend again in ${cooldown.formattedDelay}.`
+                      : `You can resend again in ${cooldown.formattedDelay}.`
+                    : cooldown.isHourlyLimited
+                      ? `Hourly limit reached (${cooldown.sendsInLastHour}/${cooldown.maxPerHour}). Please try again later.`
+                      : cooldown.blockMessage}
                 </p>
               )}
             </div>

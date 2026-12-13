@@ -16,7 +16,14 @@ import {
   SocialAuthButtons,
   type SocialProviderInput,
 } from "./SocialAuthButtons";
-import { AuthLink, cx, type AuthNavigationProps } from "./utils";
+import {
+  AuthLink,
+  cx,
+  resolveFormErrorMessage,
+  type AuthNavigationProps,
+} from "./utils";
+
+const SIGNIN_VISIBLE_FIELDS = ["email", "password"] as const;
 
 export interface SignInFormClassNames {
   root?: string;
@@ -122,20 +129,33 @@ export function SignInForm({
   const [password, setPassword] = React.useState("");
   const [remember, setRemember] = React.useState(defaultRemember);
   const [submitting, setSubmitting] = React.useState(false);
+  const [socialPending, setSocialPending] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(initialError);
   const [fieldErrors, setFieldErrors] = React.useState<AuthFieldErrors>(
     initialFieldErrors ?? {},
   );
+
+  const mountedRef = React.useRef(true);
+  const submittingRef = React.useRef(false);
+  const socialPendingRef = React.useRef(false);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   React.useEffect(() => {
     setFormError(initialError);
   }, [initialError]);
 
   React.useEffect(() => {
-    if (initialFieldErrors) {
-      setFieldErrors(initialFieldErrors);
-    }
+    setFieldErrors(initialFieldErrors ?? {});
   }, [initialFieldErrors]);
+
+  const busy = submitting || socialPending;
+  const hasEmailHandler = Boolean(authAdapter?.signInEmail);
 
   const safeNext = sanitizeNextUrl(nextUrl, "/app");
   const resolvedSignUpHref =
@@ -147,15 +167,34 @@ export function SignInForm({
       ? `Sign in to your ${appName} account to continue.`
       : "Sign in to your account to continue.");
 
+  const handleSocialPendingChange = React.useCallback((pending: boolean) => {
+    socialPendingRef.current = pending;
+    setSocialPending(pending);
+  }, []);
+
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!authAdapter?.signInEmail) {
+    if (
+      !authAdapter?.signInEmail ||
+      submittingRef.current ||
+      socialPendingRef.current
+    ) {
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     setFormError(null);
     setFieldErrors({});
+
+    let outcome:
+      | { ok: true; result: NormalizedAuthResult }
+      | {
+          ok: false;
+          bannerError: string | null;
+          callbackError: string;
+          fieldErrors: AuthFieldErrors;
+        };
 
     try {
       const raw = await authAdapter.signInEmail({
@@ -167,23 +206,57 @@ export function SignInForm({
       const result = normalizeAuthResult(raw);
 
       if (!result.ok) {
-        const message = result.error ?? "Invalid email or password.";
-        setFormError(result.error);
-        setFieldErrors(result.fieldErrors);
-        onError?.(message, result.fieldErrors);
+        const bannerError = resolveFormErrorMessage(
+          result.error,
+          result.fieldErrors,
+          SIGNIN_VISIBLE_FIELDS,
+          "Invalid email or password.",
+        );
+        const callbackError =
+          result.error ?? bannerError ?? "Invalid email or password.";
+        outcome = {
+          ok: false,
+          bannerError,
+          callbackError,
+          fieldErrors: result.fieldErrors,
+        };
+      } else {
+        outcome = { ok: true, result };
+      }
+    } catch (err) {
+      const extracted = extractAuthError(
+        err,
+        "Unable to sign in. Please try again.",
+      );
+      outcome = {
+        ok: false,
+        bannerError: extracted.error,
+        callbackError: extracted.error,
+        fieldErrors: extracted.fieldErrors,
+      };
+    }
+
+    if (!mountedRef.current) {
+      submittingRef.current = false;
+      return;
+    }
+
+    try {
+      if (!outcome.ok) {
+        setFormError(outcome.bannerError);
+        setFieldErrors(outcome.fieldErrors);
+        onError?.(outcome.callbackError, outcome.fieldErrors);
         return;
       }
 
-      onSuccess?.(result);
-    } catch (err) {
-      const extracted = extractAuthError(err, "Unable to sign in. Please try again.");
-      setFormError(extracted.error);
-      setFieldErrors(extracted.fieldErrors);
-      onError?.(extracted.error, extracted.fieldErrors);
+      onSuccess?.(outcome.result);
     } finally {
-      setSubmitting(false);
-      if (resetPasswordOnFinish) {
-        setPassword("");
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+        if (resetPasswordOnFinish) {
+          setPassword("");
+        }
       }
     }
   };
@@ -273,6 +346,7 @@ export function SignInForm({
               labelPrefix={socialLabelPrefix}
               layout={socialLayout}
               disabled={submitting}
+              onPendingChange={handleSocialPendingChange}
               onSuccess={(_provider, result) => onSuccess?.(result)}
               onError={(_provider, message) => onError?.(message, {})}
             />
@@ -322,7 +396,7 @@ export function SignInForm({
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
-                disabled={submitting}
+                disabled={busy}
                 aria-invalid={Boolean(fieldErrors.email) || undefined}
                 className={cx(INPUT_CLASS, classNames?.input)}
               />
@@ -370,7 +444,7 @@ export function SignInForm({
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                disabled={submitting}
+                disabled={busy}
                 aria-invalid={Boolean(fieldErrors.password) || undefined}
                 className={cx(INPUT_CLASS, classNames?.input)}
               />
@@ -406,7 +480,7 @@ export function SignInForm({
                   type="button"
                   role="switch"
                   aria-checked={remember}
-                  disabled={submitting}
+                  disabled={busy}
                   onClick={() => setRemember((prev) => !prev)}
                   className={cx(
                     "relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 dark:focus-visible:outline-neutral-100",
@@ -427,7 +501,7 @@ export function SignInForm({
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={busy || !hasEmailHandler}
               className={cx(SUBMIT_BUTTON_CLASS, classNames?.submitButton)}
             >
               {submitting ? <SpinnerIcon /> : <LockIcon />}
